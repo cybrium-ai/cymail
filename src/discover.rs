@@ -17,6 +17,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use futures::FutureExt;
 use hickory_resolver::Resolver;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -47,6 +48,15 @@ pub struct Reputation {
     pub raw: Option<serde_json::Value>,
 }
 
+/// One discovered host / subdomain + the passive source that surfaced it
+/// and any IPs it resolves to. theHarvester-parity host output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub host:   String,
+    pub source: String,        // crtsh / certspotter / hackertarget / ...
+    pub ips:    Vec<String>,   // resolved A/AAAA, may be empty
+}
+
 /// Top-level discover report — emitted as JSON when --format=json.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryReport {
@@ -55,6 +65,13 @@ pub struct DiscoveryReport {
     pub mx_hosts:         Vec<String>,
     pub catch_all:        Option<bool>,
     pub emails:           Vec<DiscoveredEmail>,
+    /// Passive host/subdomain harvest (theHarvester parity). Additive —
+    /// older consumers that only read `emails` keep working.
+    #[serde(default)]
+    pub hosts:            Vec<DiscoveredHost>,
+    /// Union of all IPs the discovered hosts resolve to.
+    #[serde(default)]
+    pub ip_addresses:     Vec<String>,
     pub sources_queried:  Vec<String>,
     pub elapsed_ms:       u64,
 }
@@ -70,6 +87,14 @@ pub struct DiscoverOpts {
     pub seed_names:       Vec<String>,   // patterns to guess from
     pub http_timeout:     Duration,
     pub smtp_timeout:     Duration,
+    /// theHarvester-parity passive host/subdomain harvesting.
+    pub use_hosts:        bool,
+    /// Restrict host harvest to these source names (empty = all free sources).
+    pub host_sources:     Vec<String>,
+    /// Resolve discovered hosts to IPs (bounded).
+    pub resolve_ips:      bool,
+    /// Max results kept per source (`-l`); 0 = unlimited.
+    pub per_source_limit: usize,
 }
 
 impl Default for DiscoverOpts {
@@ -90,9 +115,33 @@ impl Default for DiscoverOpts {
             ],
             http_timeout: Duration::from_secs(10),
             smtp_timeout: Duration::from_secs(8),
+            use_hosts:        true,
+            host_sources:     Vec::new(),   // all free sources
+            resolve_ips:      true,
+            per_source_limit: 0,            // unlimited unless -l given
         }
     }
 }
+
+/// Free, no-key passive host/subdomain sources. The value is a URL
+/// template (`{D}` → domain). Each response is fetched as text and
+/// scanned for `*.<domain>` hostnames, so a provider changing its JSON
+/// shape never breaks harvesting. Mirrors theHarvester's free `-b` set
+/// (crtsh, certspotter, urlscan, hackertarget, waybackarchive, rapiddns)
+/// plus OTX / anubis / threatminer. commoncrawl is handled separately
+/// (two-step index lookup); dnsdumpster is omitted — it needs a CSRF
+/// token/API key and theHarvester itself routinely fails it.
+const HOST_SOURCES: &[(&str, &str)] = &[
+    ("crtsh",        "https://crt.sh/?q=%25.{D}&output=json"),
+    ("certspotter",  "https://api.certspotter.com/v1/issuances?domain={D}&include_subdomains=true&expand=dns_names"),
+    ("hackertarget", "https://api.hackertarget.com/hostsearch/?q={D}"),
+    ("otx",          "https://otx.alienvault.com/api/v1/indicators/domain/{D}/passive_dns"),
+    ("anubis",       "https://jldc.me/anubis/subdomains/{D}"),
+    ("threatminer",  "https://api.threatminer.org/v2/domain.php?q={D}&rt=5"),
+    ("urlscan",      "https://urlscan.io/api/v1/search/?q=domain:{D}&size=100"),
+    ("wayback",      "http://web.archive.org/cdx/search/cdx?url=*.{D}&output=text&fl=original&collapse=urlkey&limit=10000"),
+    ("rapiddns",     "https://rapiddns.io/subdomain/{D}?full=1"),
+];
 
 pub async fn run(domain: &str, opts: &DiscoverOpts) -> DiscoveryReport {
     let started = std::time::Instant::now();
@@ -180,12 +229,90 @@ pub async fn run(domain: &str, opts: &DiscoverOpts) -> DiscoveryReport {
         }
     }
 
+    // 7. Passive host/subdomain harvest (theHarvester parity) + search-engine
+    //    email harvest. Every source is fetched concurrently and failures are
+    //    swallowed per-source so one dead provider never sinks the run.
+    let mut hosts: Vec<DiscoveredHost> = Vec::new();
+    let mut ip_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if opts.use_hosts {
+        let client = http_client(opts.http_timeout);
+        let want = |n: &str| {
+            opts.host_sources.is_empty()
+                || opts.host_sources.iter().any(|s| s.eq_ignore_ascii_case(n))
+        };
+        let lim = opts.per_source_limit;
+
+        let mut names: Vec<String> = Vec::new();
+        let mut futs: Vec<futures::future::BoxFuture<'static, Vec<String>>> = Vec::new();
+        for (n, tmpl) in HOST_SOURCES {
+            if !want(n) { continue; }
+            let (c, url, d) = (client.clone(), tmpl.replace("{D}", domain), domain.to_string());
+            names.push((*n).to_string());
+            futs.push(async move { cap(fetch_hosts(&c, &url, &d).await, lim) }.boxed());
+        }
+        if want("commoncrawl") {
+            let (c, d) = (client.clone(), domain.to_string());
+            names.push("commoncrawl".to_string());
+            futs.push(async move { cap(commoncrawl_hosts(&c, &d).await, lim) }.boxed());
+        }
+
+        let results = futures::future::join_all(futs).await;
+        let mut host_seen: HashSet<String> = HashSet::new();
+        for (n, res) in names.iter().zip(results) {
+            sources_queried.push(n.clone());
+            for h in res {
+                if host_seen.insert(h.clone()) {
+                    hosts.push(DiscoveredHost { host: h, source: n.clone(), ips: Vec::new() });
+                }
+            }
+        }
+        hosts.sort_by(|a, b| a.host.cmp(&b.host));
+
+        // Search-engine email harvest (DuckDuckGo + Bing HTML, best-effort).
+        if want("search") {
+            sources_queried.push("search".to_string());
+            for addr in search_emails(&client, domain).await {
+                if seen.insert(addr.to_lowercase()) {
+                    emails.push(DiscoveredEmail {
+                        address: addr, source: "search".into(),
+                        validated: None, reputation: None,
+                    });
+                }
+            }
+        }
+
+        // Resolve discovered hosts to IPs (bounded to keep DNS load sane).
+        if opts.resolve_ips && !hosts.is_empty() {
+            sources_queried.push("dns-resolve".to_string());
+            if let Ok(b) = Resolver::builder_tokio() {
+                let resolver = b.build();
+                let cap_n = hosts.len().min(200);
+                let targets: Vec<String> = hosts[..cap_n].iter().map(|h| h.host.clone()).collect();
+                let res = futures::future::join_all(targets.iter().map(|h| {
+                    let r = &resolver;
+                    async move {
+                        match r.lookup_ip(h.as_str()).await {
+                            Ok(l) => l.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+                            Err(_) => Vec::new(),
+                        }
+                    }
+                })).await;
+                for (i, ips) in res.into_iter().enumerate() {
+                    for ip in &ips { ip_set.insert(ip.clone()); }
+                    hosts[i].ips = ips;
+                }
+            }
+        }
+    }
+
     DiscoveryReport {
         domain:           domain.into(),
         scanned_at:       chrono::Utc::now().to_rfc3339(),
         mx_hosts,
         catch_all,
         emails,
+        hosts,
+        ip_addresses:     ip_set.into_iter().collect(),
         sources_queried,
         elapsed_ms:       started.elapsed().as_millis() as u64,
     }
@@ -369,4 +496,203 @@ fn urlencoding_minimal(s: &str) -> String {
             _ => format!("%{:02X}", b),
         })
         .collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// theHarvester-parity passive host/subdomain + search helpers.
+// All best-effort: any transport/parse failure yields an empty Vec so a
+// single dead provider never sinks the run.
+// ─────────────────────────────────────────────────────────────────────
+
+fn http_client(t: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(t)
+        .user_agent(format!("cymail/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Truncate to `limit` results (0 = keep all).
+fn cap(mut v: Vec<String>, limit: usize) -> Vec<String> {
+    if limit > 0 && v.len() > limit { v.truncate(limit); }
+    v
+}
+
+async fn fetch_text(client: &reqwest::Client, url: &str) -> Option<String> {
+    client.get(url).send().await.ok()?.text().await.ok()
+}
+
+/// Fetch a source URL and scan the raw body for `*.<domain>` hostnames.
+/// Works uniformly across JSON (crt.sh, certspotter, OTX, anubis,
+/// threatminer, urlscan), CSV (hackertarget), plain-text (wayback) and
+/// HTML (rapiddns) — no per-provider schema coupling.
+async fn fetch_hosts(client: &reqwest::Client, url: &str, domain: &str) -> Vec<String> {
+    match fetch_text(client, url).await {
+        Some(body) => extract_hosts(&body, domain),
+        None => Vec::new(),
+    }
+}
+
+/// CommonCrawl needs two hops: resolve the latest index's cdx-api, then
+/// query it. Kept separate from the templated sources for that reason.
+async fn commoncrawl_hosts(client: &reqwest::Client, domain: &str) -> Vec<String> {
+    let Some(info) = fetch_text(client, "https://index.commoncrawl.org/collinfo.json").await else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(&info) else {
+        return Vec::new();
+    };
+    let Some(api) = arr.first().and_then(|e| e.get("cdx-api")).and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let url = format!("{api}?url=*.{domain}&output=text&fl=url&limit=5000");
+    fetch_hosts(client, &url, domain).await
+}
+
+/// Search-engine email harvest — DuckDuckGo + Bing HTML, scanned for
+/// `<local>@<domain>`. Best-effort (engines may rate-limit/obfuscate).
+async fn search_emails(client: &reqwest::Client, domain: &str) -> Vec<String> {
+    let urls = [
+        format!("https://duckduckgo.com/html/?q=%22%40{domain}%22"),
+        format!("https://www.bing.com/search?q=%22%40{domain}%22&count=50"),
+    ];
+    let mut out = Vec::new();
+    for u in urls {
+        if let Some(body) = fetch_text(client, &u).await {
+            out.extend(extract_emails(&body, domain));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Pull every `*.<domain>` hostname out of arbitrary text. Walks left
+/// from each `<domain>` occurrence across valid hostname bytes. Cheap,
+/// dependency-free, and format-agnostic.
+fn extract_hosts(text: &str, domain: &str) -> Vec<String> {
+    let hay = normalize_body(text);
+    let bytes = hay.as_bytes();
+    let dl = domain.len();
+    let dotdom = format!(".{domain}");
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find(domain) {
+        let at = start + rel;
+        let end = at + dl;
+        // Must be a label boundary on the right (end of string, or a
+        // non-hostname byte) so "notexample.com" ≠ "example.com".
+        let right_ok = end >= bytes.len() || !is_host_byte(bytes[end]);
+        let mut b = at;
+        while b > 0 && is_host_byte(bytes[b - 1]) { b -= 1; }
+        if right_ok {
+            let cand = hay[b..end].trim_matches('.').trim_start_matches("*.");
+            // Proper label boundary on the left: the host must BE the apex
+            // or a true subdomain (`.<domain>`), so "notexample.com" is out.
+            let in_scope = cand == domain || cand.ends_with(&dotdom);
+            if in_scope && !cand.contains('@') {
+                out.push(cand.to_string());
+            }
+        }
+        start = end;
+        if start >= hay.len() { break; }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Pull every `<local>@<domain>` address out of arbitrary text.
+fn extract_emails(text: &str, domain: &str) -> Vec<String> {
+    let hay = normalize_body(text);
+    let bytes = hay.as_bytes();
+    let suffix = format!("@{domain}");
+    let sl = suffix.len();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find(&suffix) {
+        let at = start + rel;          // position of '@'
+        let end = at + sl;
+        let right_ok = end >= bytes.len() || !is_host_byte(bytes[end]);
+        let mut b = at;
+        while b > 0 && is_local_byte(bytes[b - 1]) { b -= 1; }
+        if right_ok && b < at {        // require a non-empty local part
+            let cand = &hay[b..end];
+            if cand.ends_with(domain) {
+                out.push(cand.to_string());
+            }
+        }
+        start = end;
+        if start >= hay.len() { break; }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Lowercase + flatten JSON/text escape sequences to spaces so a `\n`
+/// separating crt.sh SANs can't glue its `n` onto the next hostname
+/// (`\napp.example.com` → ` app.example.com`). Boundary-only — never
+/// alters hostname/local-part bytes.
+fn normalize_body(text: &str) -> String {
+    text.to_lowercase()
+        .replace("\\n", " ")
+        .replace("\\r", " ")
+        .replace("\\t", " ")
+        .replace("\\/", "/")
+        .replace("\\\"", " ")
+}
+
+#[inline]
+fn is_host_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
+}
+
+#[inline]
+fn is_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_' || b == b'+'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_hosts_pulls_subdomains() {
+        let body = r#"[{"name_value":"api.example.com"},{"name_value":"*.app.example.com"}]"#;
+        let h = extract_hosts(body, "example.com");
+        assert!(h.contains(&"api.example.com".to_string()));
+        assert!(h.contains(&"app.example.com".to_string()));
+    }
+
+    #[test]
+    fn extract_hosts_handles_escaped_newline_separator() {
+        // crt.sh raw JSON separates SANs with an escaped \n; the `n` must
+        // NOT glue onto the next hostname.
+        let body = r#"{"name_value":"example.com\napp.example.com\nwww.example.com"}"#;
+        let h = extract_hosts(body, "example.com");
+        assert!(h.contains(&"app.example.com".to_string()), "got {h:?}");
+        assert!(!h.iter().any(|x| x.starts_with('n')), "escape artifact in {h:?}");
+    }
+
+    #[test]
+    fn extract_hosts_rejects_suffix_collision() {
+        // notexample.com must not match example.com
+        let h = extract_hosts("evil-notexample.com here", "example.com");
+        assert!(h.is_empty(), "false match: {h:?}");
+    }
+
+    #[test]
+    fn extract_emails_requires_local_part() {
+        let found = extract_emails("contact admin@example.com or just @example.com", "example.com");
+        assert!(found.contains(&"admin@example.com".to_string()));
+        assert!(!found.iter().any(|e| e.starts_with('@')));
+    }
+
+    #[test]
+    fn cap_truncates() {
+        let v = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(cap(v.clone(), 2).len(), 2);
+        assert_eq!(cap(v, 0).len(), 3);
+    }
 }

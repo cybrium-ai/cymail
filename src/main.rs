@@ -78,6 +78,19 @@ enum Commands {
         /// Comma-separated extra seed names to guess against.
         #[arg(long, value_delimiter = ',')]
         seed: Vec<String>,
+        /// Passive host sources to use (default: all). theHarvester `-b` parity,
+        /// e.g. -b crtsh,certspotter,hackertarget,wayback,search
+        #[arg(short = 'b', long = "sources", value_delimiter = ',')]
+        sources: Vec<String>,
+        /// Max results kept per source (theHarvester `-l`; 0 = unlimited).
+        #[arg(short = 'l', long, default_value_t = 0)]
+        limit: usize,
+        /// Emails only — skip passive host/subdomain harvesting.
+        #[arg(long)]
+        no_hosts: bool,
+        /// Skip resolving discovered hosts to IPs.
+        #[arg(long)]
+        no_resolve: bool,
     },
     /// Report this host's hardware root-of-trust (TPM / Secure Enclave) (v0.2).
     Attest {
@@ -226,13 +239,19 @@ async fn main() {
                 }
             }
         }
-        Commands::Discover { domain, format, no_smtp, no_reputation, seed } => {
+        Commands::Discover { domain, format, no_smtp, no_reputation, seed, sources, limit, no_hosts, no_resolve } => {
             print_banner();
             let mut opts = discover::DiscoverOpts::default();
             if no_smtp        { opts.use_smtp_validate = false; }
             if no_reputation  { opts.use_reputation    = false; }
+            if no_hosts       { opts.use_hosts         = false; }
+            if no_resolve     { opts.resolve_ips       = false; }
+            if limit > 0      { opts.per_source_limit  = limit; }
             if !seed.is_empty() {
                 opts.seed_names.extend(seed.into_iter().filter(|s| !s.trim().is_empty()));
+            }
+            if !sources.is_empty() {
+                opts.host_sources = sources.into_iter().filter(|s| !s.trim().is_empty()).collect();
             }
             let r = discover::run(&domain, &opts).await;
             print_discovery(&r, &format);
@@ -452,7 +471,8 @@ fn print_discovery(r: &discover::DiscoveryReport, format: &str) {
         None        => "(not probed)",
     });
     eprintln!("  Sources:   {}", r.sources_queried.join(", "));
-    eprintln!("  Found:     {} addresses in {} ms\n", r.emails.len(), r.elapsed_ms);
+    eprintln!("  Found:     {} addresses · {} hosts · {} IPs in {} ms\n",
+        r.emails.len(), r.hosts.len(), r.ip_addresses.len(), r.elapsed_ms);
     for em in &r.emails {
         let mark = match em.validated {
             Some(true)  => "\x1b[32m✓\x1b[0m",
@@ -470,6 +490,14 @@ fn print_discovery(r: &discover::DiscoveryReport, format: &str) {
             if badges.is_empty() { String::new() } else { format!(" \x1b[31m[{}]\x1b[0m", badges.join(",")) }
         }).unwrap_or_default();
         eprintln!("    {} {:<48} ({}){}", mark, em.address, em.source, rep);
+    }
+    if !r.hosts.is_empty() {
+        eprintln!("\n  \x1b[36m\x1b[1mHosts / subdomains\x1b[0m ({}):", r.hosts.len());
+        for h in &r.hosts {
+            let ips = if h.ips.is_empty() { String::new() }
+                      else { format!(" \x1b[2m[{}]\x1b[0m", h.ips.join(", ")) };
+            eprintln!("    {:<52} ({}){}", h.host, h.source, ips);
+        }
     }
 }
 
