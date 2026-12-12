@@ -616,7 +616,7 @@ fn extract_emails(text: &str, domain: &str) -> Vec<String> {
         let right_ok = end >= bytes.len() || !is_host_byte(bytes[end]);
         let mut b = at;
         while b > 0 && is_local_byte(bytes[b - 1]) { b -= 1; }
-        if right_ok && b < at {        // require a non-empty local part
+        if right_ok && is_plausible_local(&hay[b..at]) {
             let cand = &hay[b..end];
             if cand.ends_with(domain) {
                 out.push(cand.to_string());
@@ -646,6 +646,20 @@ fn normalize_body(text: &str) -> String {
 #[inline]
 fn is_host_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
+}
+
+/// Reject junk local-parts harvested from arbitrary page text —
+/// e.g. `22@domain` (a number glued to `@` in search HTML) or `.@domain`.
+/// Requires ≥2 chars, at least one ASCII letter, and no leading/trailing
+/// or doubled dots. Drops the search-extraction noise seen in the
+/// cymail-vs-theHarvester comparison without losing real addresses
+/// (legit all-numeric local-parts are vanishingly rare in OSINT).
+fn is_plausible_local(local: &str) -> bool {
+    local.len() >= 2
+        && local.chars().any(|c| c.is_ascii_alphabetic())
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
 }
 
 #[inline]
@@ -687,6 +701,20 @@ mod tests {
         let found = extract_emails("contact admin@example.com or just @example.com", "example.com");
         assert!(found.contains(&"admin@example.com".to_string()));
         assert!(!found.iter().any(|e| e.starts_with('@')));
+    }
+
+    #[test]
+    fn extract_emails_rejects_junk_local_parts() {
+        // "22@example.com" is the search-HTML false positive from the
+        // cymail-vs-theHarvester run; numeric-only / dotted junk must drop.
+        let found = extract_emails(
+            "ssh port 22@example.com .@example.com a@example.com admin.ops@example.com x..y@example.com",
+            "example.com",
+        );
+        assert!(found.contains(&"admin.ops@example.com".to_string()), "lost real addr: {found:?}");
+        assert!(!found.contains(&"22@example.com".to_string()), "numeric FP kept: {found:?}");
+        assert!(!found.iter().any(|e| e.starts_with('.') || e.contains("..")), "dotted junk: {found:?}");
+        assert!(!found.contains(&"a@example.com".to_string()), "1-char local kept: {found:?}");
     }
 
     #[test]
